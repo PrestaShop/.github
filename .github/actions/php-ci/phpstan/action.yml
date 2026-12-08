@@ -128,6 +128,24 @@ runs:
         # analysing the same level. Emitted as its own include, placed before the module
         # config below, so a module that deliberately pins phpVersion still wins.
         PHP_VERSION_ID=$(echo "${{ inputs.php-version }}" | awk -F. '{ printf "%d%02d00", $1, ($2 == "" ? 0 : $2) }')
+
+        # Older PHPStan releases (e.g. 1.12 shipped with PrestaShop 9.1 and 9.2) reject a phpVersion
+        # above the last PHP they know, failing the whole run. Read that ceiling from the installed
+        # PHPStan's own parameters schema and analyse at it instead. PHPRC is unset so the module's
+        # auto_prepend_file is not loaded here.
+        PHPSTAN_MAX_PHP_VERSION_ID=$(env -u PHPRC php -r '
+          foreach (["conf/parametersSchema.neon", "conf/config.neon"] as $file) {
+            $schema = @file_get_contents("phar://" . $argv[1] . "/" . $file);
+            if ($schema && preg_match("/phpVersion: schema\(.*?max\((\d+)\)/s", $schema, $match)) {
+              echo $match[1];
+              break;
+            }
+          }' ../../vendor/phpstan/phpstan/phpstan.phar || true)
+        if [ -n "$PHPSTAN_MAX_PHP_VERSION_ID" ] && [ "$PHP_VERSION_ID" -gt "$PHPSTAN_MAX_PHP_VERSION_ID" ]; then
+          echo "::warning::PHPStan $(../../vendor/bin/phpstan --version --no-ansi | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1) does not know PHP ${{ inputs.php-version }}, analysing at PHP language level $PHPSTAN_MAX_PHP_VERSION_ID instead"
+          PHP_VERSION_ID=$PHPSTAN_MAX_PHP_VERSION_ID
+        fi
+
         PHP_VERSION_CONFIG="phpstan-php-version.neon"
         printf 'parameters:\n    phpVersion: %s\n' "$PHP_VERSION_ID" > "$PHP_VERSION_CONFIG"
         echo "✓ Analysing at PHP language level $PHP_VERSION_ID (from php-version ${{ inputs.php-version }})"
