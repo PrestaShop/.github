@@ -1,0 +1,208 @@
+# Builds a module when a GitHub release is published, attaches the zip to the release
+# and publishes it on the PrestaShop Marketplace (pre-releases are not published).
+#
+# Call it from the module repository:
+#
+#   name: Publish release
+#   on:
+#     release:
+#       types: [published]
+#   jobs:
+#     publish:
+#       uses: PrestaShop/.github/.github/workflows/publish-release.yml@master
+#       permissions:
+#         contents: write
+#       secrets:
+#         MARKETPLACE_API_KEY: ${{ secrets.MARKETPLACE_API_KEY }}
+#
+# The module needs a .github/mktp-metadata.json file (see the README of this repository).
+name: Publish release
+
+on:
+  workflow_call:
+    inputs:
+      module_name:
+        description: 'Technical name of the module, when it differs from the repository name'
+        required: false
+        default: ''
+        type: string
+      metadata_path:
+        description: 'Path of the Marketplace metadata file in the module repository'
+        required: false
+        default: '.github/mktp-metadata.json'
+        type: string
+      makefile_rule:
+        description: 'Custom Makefile rule to execute for building and cleaning'
+        required: false
+        default: ''
+        type: string
+      include_hidden_files:
+        description: 'Include hidden files in archive (clean the confidential ones with makefile_rule)'
+        required: false
+        default: false
+        type: boolean
+      autoindex_excluded_folders:
+        description: 'List of folders that should not be autoindexed, separated by commas'
+        required: false
+        default: ''
+        type: string
+      marketplace_dry_run:
+        description: 'Show what would be sent to the Marketplace without uploading anything'
+        required: false
+        default: false
+        type: boolean
+    secrets:
+      MARKETPLACE_API_KEY:
+        description: 'Seller API key of the Marketplace (organization secret)'
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Check the release
+    runs-on: ubuntu-latest
+    if: github.event_name == 'release'
+    outputs:
+      module: ${{ steps.check.outputs.module }}
+      version: ${{ steps.check.outputs.version }}
+      zip: ${{ steps.check.outputs.zip }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.release.tag_name }}
+
+      - name: Compare the tag with the module version
+        id: check
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+          MODULE: ${{ inputs.module_name || github.event.repository.name }}
+          METADATA: ${{ inputs.metadata_path }}
+          PRERELEASE: ${{ github.event.release.prerelease }}
+        run: |
+          version="${TAG#v}"
+          main_file="${MODULE}.php"
+          if [ ! -f "$main_file" ]; then
+            echo "::error::Main module file $main_file not found"
+            exit 1
+          fi
+          module_version=$(grep -oE "\\\$this->version\s*=\s*['\"][^'\"]+['\"]" "$main_file" | head -1 | sed -E "s/.*['\"]([^'\"]+)['\"]/\1/")
+          if [ "$module_version" != "$version" ]; then
+            echo "::error file=$main_file::The tag $TAG does not match the module version '$module_version'"
+            exit 1
+          fi
+          if [ -f config.xml ] && ! grep -q "<version><!\[CDATA\[$version\]\]></version>" config.xml; then
+            echo "::warning file=config.xml::config.xml does not declare version $version"
+          fi
+          if [ "$PRERELEASE" != "true" ] && [ ! -f "$METADATA" ]; then
+            echo "::error::$METADATA is missing: the release cannot be published on the Marketplace"
+            exit 1
+          fi
+          {
+            echo "module=$MODULE"
+            echo "version=$version"
+            echo "zip=${MODULE}-${TAG}.zip"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build the module
+    runs-on: ubuntu-latest
+    needs: check
+    steps:
+      - uses: PrestaShop/.github/.github/actions/build-module-artifact@master
+        with:
+          makefile_rule: ${{ inputs.makefile_rule }}
+          include_hidden_files: ${{ inputs.include_hidden_files }}
+          autoindex_excluded_folders: ${{ inputs.autoindex_excluded_folders }}
+
+  attach:
+    name: Attach the zip to the release
+    runs-on: ubuntu-latest
+    needs: [check, build]
+    permissions:
+      contents: write
+    steps:
+      - name: Download the built module
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ github.event.repository.name }}
+          path: artifact
+
+      - name: Create the zip
+        env:
+          REPOSITORY: ${{ github.event.repository.name }}
+          MODULE: ${{ needs.check.outputs.module }}
+          ZIP: ${{ needs.check.outputs.zip }}
+        # Python's zipfile rather than zip, which silently wrote no archive on ubuntu-26.04.
+        # Hidden files (.git, .github) are already left out of the artifact.
+        run: |
+          cd artifact
+          if [ "$REPOSITORY" != "$MODULE" ]; then
+            mv "$REPOSITORY" "$MODULE"
+          fi
+          python3 -m zipfile -c "../$ZIP" "$MODULE"
+          cd ..
+          python3 -m zipfile -t "$ZIP"
+          echo "$ZIP: $(python3 -c 'import sys, zipfile; print(len(zipfile.ZipFile(sys.argv[1]).namelist()))' "$ZIP") entries"
+
+      - name: Upload the zip to the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.release.tag_name }}
+          ZIP: ${{ needs.check.outputs.zip }}
+        run: gh release upload "$TAG" "$ZIP" --clobber -R "$GITHUB_REPOSITORY"
+
+  marketplace:
+    name: Publish on the Marketplace
+    runs-on: ubuntu-latest
+    needs: [check, attach]
+    if: github.event.release.prerelease == false
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.release.tag_name }}
+
+      - name: Download the zip from the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.release.tag_name }}
+          ZIP: ${{ needs.check.outputs.zip }}
+        run: gh release download "$TAG" -p "$ZIP" -R "$GITHUB_REPOSITORY" -D "$RUNNER_TEMP"
+
+      - name: Write the changelog
+        env:
+          BODY: ${{ github.event.release.body }}
+          URL: ${{ github.event.release.html_url }}
+        run: |
+          if [ -n "$BODY" ]; then
+            printf '%s\n' "$BODY" > "$RUNNER_TEMP/changelog.md"
+          else
+            printf 'See %s\n' "$URL" > "$RUNNER_TEMP/changelog.md"
+          fi
+
+      - name: Install the publishing tool
+        run: composer global require --no-interaction prestashop/publish-on-marketplace:^2.0
+
+      - name: Publish
+        env:
+          MARKETPLACE_API_KEY: ${{ secrets.MARKETPLACE_API_KEY }}
+          ZIP: ${{ needs.check.outputs.zip }}
+          METADATA: ${{ inputs.metadata_path }}
+          DRY_RUN: ${{ inputs.marketplace_dry_run }}
+        run: |
+          if [ -z "$MARKETPLACE_API_KEY" ]; then
+            echo "::error::MARKETPLACE_API_KEY is not passed to the workflow"
+            exit 1
+          fi
+          args=(
+            --archive="$RUNNER_TEMP/$ZIP"
+            --metadata-json="$GITHUB_WORKSPACE/$METADATA"
+            --changelog-file="$RUNNER_TEMP/changelog.md"
+          )
+          if [ "$DRY_RUN" = "true" ]; then
+            args+=(--dry-run)
+          fi
+          "$(composer global config bin-dir --absolute --quiet)/publish-on-marketplace" "${args[@]}"
